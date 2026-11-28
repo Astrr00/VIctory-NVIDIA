@@ -8959,10 +8959,17 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // many: then beside the others. `VICTORY_FRONT_ORDER` (on unless 0):
+        // always beside the others, so the helpers start at once, and the
+        // longest span first (the constants heap's span was the flush's tail
+        // when it started after the textures and the short spans).
+        let order = crate::toggled!("VICTORY_FRONT_ORDER");
+        let few = if order { 0 } else { 256 };
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        if order {
+            spans.sort_by_key(|(_, from, to)| std::cmp::Reverse(*to - *from));
+        }
+        let many = spans.len() > few;
         if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -8974,8 +8981,15 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let longest_first = order && !spans.is_empty();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
+            // The textures first: they are the longer pieces. With the order
+            // switch the longest span goes ahead of them.
+            let i = match i {
+                0 if longest_first => due.len(),
+                i if longest_first && i <= due.len() => i - 1,
+                i => i,
+            };
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
