@@ -354,21 +354,23 @@ If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
-### Discord Rich Presence (optional)
+### Discord Rich Presence
 
-Your Discord profile can show the game while you play, with what is on screen
-(menu or world), the console profile, DLSS, FSR 3 frame generation, the frame
-rate and the time played. It is off unless you give it a Discord application:
+Your Discord profile shows the game while you play, with what is on screen
+(menu or world), DLSS, FSR 3 frame generation, the frame rate and the time
+played. It is on by default, through this tree's own Discord application
+(its name and its `icon` asset are what Discord shows; the application id is
+in `crates/victory-gpu/src/presence.rs`).
 
-1. At [discord.com/developers/applications](https://discord.com/developers/applications)
-   make a new application. Its name is what Discord shows as "Playing …".
-2. Under *Rich Presence → Art Assets* upload a picture of your choice and name
-   it `icon` (or name it as you like and pass `VICTORY_DISCORD_ICON=<name>`).
-   This repository carries no picture of the title.
-3. Copy the *Application ID* from *General Information* and start with
-   `--set VICTORY_DISCORD_APP=<Application ID>` (with `scripts\play-nvidia.ps1`:
-   `-More @{VICTORY_DISCORD_APP='<Application ID>'}`), or put the line
-   `VICTORY_DISCORD_APP=<Application ID>` into `victory-settings.txt`.
+- Off: `--set VICTORY_DISCORD_APP=0` (with `scripts\play-nvidia.ps1`:
+  `-More @{VICTORY_DISCORD_APP='0'}`), or the line `VICTORY_DISCORD_APP=0` in
+  `victory-settings.txt`.
+- Your own application instead: make one at
+  [discord.com/developers/applications](https://discord.com/developers/applications)
+  (its name is what Discord shows as "Playing …"), upload a picture under
+  *Rich Presence → Art Assets* named `icon` (or pass
+  `VICTORY_DISCORD_ICON=<name>`), and pass its *Application ID* as
+  `VICTORY_DISCORD_APP=<id>`. This repository carries no picture of the title.
 
 Discord must run on the same PC, with *Settings → Activity Privacy → Share my
 activity* on. The presence appears within about 20 seconds of the first frame
