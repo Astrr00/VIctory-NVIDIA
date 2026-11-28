@@ -4092,14 +4092,22 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // `VICTORY_WAIT_NEUTRAL=1`: a texture view that waits for its
+            // upload shows the neutral texture (mid-gray, as a slot shown
+            // later does) instead of zeros (black).
+            let mut neutral = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if later && is_texture_view(&view) && crate::asked_for!("VICTORY_WAIT_NEUTRAL") {
+                    neutral = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(neutral));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
