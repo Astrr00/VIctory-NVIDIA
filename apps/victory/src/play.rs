@@ -69,12 +69,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
-    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
+    // A frame's texture passes within 8 ms together (foxhound 0.2.0-pre.4, from its PR #13). Helpers
+    // not woken at each submission's start: on a Ryzen 7 5800X (8 cores) waking them cost more than it
+    // gave (2026-11-28 A/B, heavy scenes 14.3 -> 14.9 fps; foxhound's launcher sets 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
-    ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
-    ("VICTORY_HELPER_PRIORITY", "1"),
+    ("VICTORY_PASSES_HOT", "0"),
+    // The layer's threads a frame waits for above normal priority, the threads that translate lists
+    // left at normal ("on" is no number: `cores::ask` sets none). With "1" (foxhound: cutscene worst
+    // second 74.8 -> 63.8 ms) the eight list threads ran above normal too, and on a Ryzen 7 5800X they
+    // pushed aside the title's threads and our submitting thread (2026-11-28 A/B: 21.8 -> 24.2 fps
+    // quiet, 12.8 -> 14.3 heavy; submitting thread 42.5 -> 37.6 ms a frame)
+    ("VICTORY_HELPER_PRIORITY", "on"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
