@@ -1,5 +1,11 @@
 # VIctory on NVIDIA
 
+> **This is an independent continuation** of
+> [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+> split off on 2026-11-28 at `63b902f`. Changes made upstream after that point
+> are not carried over automatically. Issues and pull requests for this tree
+> go to [Astrr00/VIctory-NVIDIA](https://github.com/Astrr00/VIctory-NVIDIA).
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
@@ -43,7 +49,8 @@
 **The easy way: one file, nothing to build**
 
 1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
+   [latest release](https://github.com/Astrr00/VIctory-NVIDIA/releases/latest)
+   (no release of this tree yet: build it yourself as below until there is one).
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
@@ -109,7 +116,7 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+git clone https://github.com/Astrr00/VIctory-NVIDIA
 cd VIctory-NVIDIA
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
@@ -307,7 +314,7 @@ title's Xbox Series build v1.0.2.1 (the folder with
 `game_scarlett_master.exe`).
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+git clone https://github.com/Astrr00/VIctory-NVIDIA
 cd VIctory-NVIDIA
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
@@ -365,6 +372,10 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
+  by trustno1-coder and its contributors: the NVIDIA fork this tree continues
+  (DLSS, frame generation, the F1 menu and F3 panel, the launcher), up to
+  `63b902f`. "This fork" in the sections above means that work.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
