@@ -730,11 +730,18 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            // `VICTORY_START_OVERLAP` (on unless 0): only spans that really
+            // overlap this one. Two small textures packed within HEAD of each
+            // other (smaller than HEAD) clashed by their starts alone, and each
+            // rewrite of one made the other null.
+            Rule::Start => {
+                let overlap_only = crate::toggled!("VICTORY_START_OVERLAP");
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                    .filter(|(at, span)| !overlap_only || (**at < end && span.0 > start))
+                    .map(|(at, _)| *at)
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -1099,12 +1106,29 @@ struct Waiting {
 /// waited for it (33-44 s of other threads in a run of 150 s before, against
 /// 3.8-5.2 s of the pass: coolfox-20261126-232343, -233017).
 /// `VICTORY_QUEUE_MARKS=0`: the lock is taken every time, as before.
+///
+/// Beside each mark, the frame (plus one) and write (low 32 bits) with which
+/// a run of the frame's pass last took the slot ([`QueueMarks::claim`]).
 #[derive(Default)]
-pub(crate) struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>);
+pub(crate) struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>, Box<[std::sync::atomic::AtomicU64]>);
 
 impl QueueMarks {
     fn new(count: usize) -> Self {
-        QueueMarks((0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+        QueueMarks(
+            (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        )
+    }
+
+    /// A run of the frame's pass takes slot `index`, as write `write`, in
+    /// `frame`: false if another run took that write in that frame already
+    /// (true past the marks). A slot written again meanwhile is taken anew.
+    fn claim(&self, index: u32, frame: u64, write: u64) -> bool {
+        let Some(taken) = self.1.get(index as usize) else {
+            return true;
+        };
+        let mark = (frame.wrapping_add(1) << 32) | (write & 0xffff_ffff);
+        taken.swap(mark, std::sync::atomic::Ordering::Relaxed) != mark
     }
 
     /// Under the queue's lock: slot `index` holds the entry of write
@@ -2354,6 +2378,14 @@ impl HostHeap {
         (order, known, census)
     }
 
+    /// Whether a run of the frame's pass may take title slot `index` in
+    /// `frame`: not if another run took it in that frame already
+    /// ([`QueueMarks::claim`]). The early run and the frame's own run overlap
+    /// on two list threads and walk the same slots due in the same order.
+    pub(crate) fn texture_slot_claim(&self, index: u32, frame: u64, write: u64) -> bool {
+        self.marks.claim(index, frame, write)
+    }
+
     /// The write of the entry the queue holds for title slot `index`, by its
     /// marks (0: none; [`QueueMarks`]); `None`: not known so (ask the queue).
     pub(crate) fn texture_slot_write(&self, index: u32) -> Option<u64> {
@@ -3197,14 +3229,20 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        // With `VICTORY_WAIT_NEUTRAL=1` a texture view shows the neutral
+        // texture here too (stale and unmapped slots), not black.
+        let mut kept = None;
         match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if is_texture_view(&view) && crate::asked_for!("VICTORY_WAIT_NEUTRAL") => {
+                kept = neutral_for(&view, self.at(index));
+            }
             Some(view) => null_for(&view, self.at(index)),
             None => null_view(self.at(index)),
         }
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3566,6 +3604,22 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                #[cfg(feature = "diagnostics")]
+                {
+                    LIST_VIEWS_MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let again = MADE_THIS_FRAME.with(|m| {
+                        let mut m = m.borrow_mut();
+                        let frame = crate::frame::current();
+                        if m.0 != frame {
+                            m.0 = frame;
+                            m.1.clear();
+                        }
+                        !m.1.insert(words)
+                    });
+                    if again {
+                        LIST_VIEWS_MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -5695,6 +5749,21 @@ mod tests {
         rr(size, offset, len).0
     }
 
+    /// One run of the frame's pass takes a slot's write per frame; the next
+    /// frame, or once written again, it is free; past the marks always.
+    #[test]
+    fn a_slot_is_taken_by_one_run_a_frame() {
+        let marks = QueueMarks::new(4);
+        assert!(marks.claim(1, 7, 3));
+        assert!(!marks.claim(1, 7, 3));
+        assert!(marks.claim(2, 7, 3));
+        // Written again in the same frame: taken anew.
+        assert!(marks.claim(1, 7, 4));
+        assert!(marks.claim(1, 8, 4));
+        assert!(!marks.claim(1, 8, 4));
+        assert!(marks.claim(9, 7, 3) && marks.claim(9, 7, 3));
+    }
+
     /// The table of the first review, plus the counterexample it found: 100
     /// bytes of buffer, an offset of 112 — the clamp this replaced viewed bytes
     /// 96 to 99, which the request had asked nothing about.
@@ -6394,6 +6463,18 @@ mod tests {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// A small texture that ends before its neighbour starts (both within
+    /// 4 KiB of each other, as logged on 2026-11-28) does not replace it.
+    #[test]
+    fn a_small_texture_before_another_leaves_it() {
+        let mut spans = Spans::default();
+        assert!(spans.note(1, 0x5_5bc1_0000, 0x5_5bc6_6000, true).is_empty());
+        assert!(spans.note(2, 0x5_5bc0_f400, 0x5_5bc0_f700, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2]);
     }
 
     /// A slot written with another texture leaves its old span; the same
@@ -7112,4 +7193,18 @@ mod bake_flip_tests {
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
+}
+
+/// Diagnostics: views the list threads made (a list-view cache miss), and of
+/// those how many the same thread had made already in this frame, i.e. what a
+/// frame-long cache per thread would keep (the design of
+/// VICTORY_LIST_VIEWS_FRAME, measured before it is built).
+#[cfg(feature = "diagnostics")]
+pub(crate) static LIST_VIEWS_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The frame and the record words this thread made views of in it.
+    static MADE_THIS_FRAME: std::cell::RefCell<(u64, std::collections::HashSet<[u32; 3]>)> =
+        std::cell::RefCell::new((0, std::collections::HashSet::new()));
 }

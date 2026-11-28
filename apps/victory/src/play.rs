@@ -94,6 +94,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
+    // A slot rewritten with another texture of the same dimension keeps showing the old one until
+    // the new one is uploaded, and a texture view that waits shows the mid-gray stand-in, not zeros:
+    // on an RTX 3070 Ti (8 GB) faces showed green patches while their textures were swapped, gone
+    // with both (2026-11-28). The render-target reserve, once re-armed, holds 5 s instead of 20.
+    ("VICTORY_KEEP_SHOWN", "2"),
+    ("VICTORY_WAIT_NEUTRAL", "1"),
+    ("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS", "5000"),
+    // The early run and the frame's own run of the texture pass overlap and took the same slots;
+    // each slot is now taken by one of them a frame. In one A/B run (2026-11-28, 30-s phases):
+    // slots due 120-370 against 400-3,600 without, 0.3-1.7 frames late against 2-13, fps the same.
+    ("VICTORY_PASS_CLAIM", "1"),
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),

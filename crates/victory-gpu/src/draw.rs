@@ -1083,6 +1083,9 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Slots a run of the frame's pass left since the last 5-second line, as
+/// another run had taken them in the same frame (`VICTORY_PASS_CLAIM=1`).
+pub(crate) static HEAP_TEXTURE_CLAIMED: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -3241,6 +3244,16 @@ impl State {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
+            }
+            // The early run and the frame's own run overlap on two list
+            // threads and take the same slots due: one that the other run took
+            // in this frame is left to it (`VICTORY_PASS_CLAIM=1`). (A run that
+            // stops at a slot it took, upload refused or not admitted, leaves
+            // it due without telling: the other run then sees it a frame
+            // later.)
+            if frame_pass && crate::asked_for!("VICTORY_PASS_CLAIM") && !host.texture_slot_claim(index, frame, write) {
+                HEAP_TEXTURE_CLAIMED.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
             outcome(slot_outcome::TAKEN);
             // A placed texture whose memory is not mapped (not streamed in

@@ -497,7 +497,62 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    // `VICTORY_RETIRE_BATCH=1`: a thread that batches (the list threads)
+    // keeps them and hands them over together, under one lock per 64 and
+    // after each recording; each keeps its own number, so it is dropped
+    // later than it could be, never earlier.
+    let mut object = Some(object);
+    if crate::asked_for!("VICTORY_RETIRE_BATCH") {
+        let _ = RETIRING.try_with(|batch| {
+            let mut batch = batch.borrow_mut();
+            if let Some(batch) = batch.as_mut() {
+                batch.0.extend(object.take().map(|o| (started, o)));
+                if batch.0.len() >= 64 {
+                    batch.hand_over();
+                }
+            }
+        });
+    }
+    if let Some(object) = object {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    }
+}
+
+/// A list thread's resources let go and not handed to [`RETIRED`] yet
+/// (`VICTORY_RETIRE_BATCH`).
+struct Retiring(Vec<(u64, ID3D12Resource)>);
+
+impl Retiring {
+    fn hand_over(&mut self) {
+        if !self.0.is_empty() {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.drain(..).map(|(at, o)| (at, Retired::Resource(o))));
+        }
+    }
+}
+
+impl Drop for Retiring {
+    /// A thread that ends never drops one before its time.
+    fn drop(&mut self) {
+        self.hand_over();
+    }
+}
+
+thread_local! {
+    static RETIRING: std::cell::RefCell<Option<Retiring>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread batches what it lets go ([`retire_resource`]): a list thread.
+pub(crate) fn retire_batching() {
+    let _ = RETIRING.try_with(|batch| *batch.borrow_mut() = Some(Retiring(Vec::new())));
+}
+
+/// Hands this thread's batch over (after each recording).
+pub(crate) fn retire_flush() {
+    let _ = RETIRING.try_with(|batch| {
+        if let Some(batch) = batch.borrow_mut().as_mut() {
+            batch.hand_over();
+        }
+    });
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -4805,7 +4860,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer_waited(crate::shadow::card_hash_bytes(size), !crate::asked_for!("VICTORY_HASH_NO_WAIT"))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -5752,8 +5807,13 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // `VICTORY_LAND_ASIDE=1`: the late helper, which lands at every poke
+        // the relay and the settles give, resets and gives back the landed
+        // lists; the submitting thread goes on.
+        if !crate::asked_for!("VICTORY_LAND_ASIDE") {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -9998,6 +10058,12 @@ impl Meter {
                         slots[9],
                     );
                 }
+                let claimed = crate::draw::HEAP_TEXTURE_CLAIMED.swap(0, Ordering::Relaxed);
+                if claimed > 0 {
+                    tracing::info!(
+                        "the pass over textures picked by index: {claimed} slots in the last 5 seconds left to the other run                          of the frame's pass, which had taken them in the same frame (VICTORY_PASS_CLAIM)"
+                    );
+                }
                 let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let nothing = crate::draw::HEAP_TEXTURE_NOTHING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let ahead_of = crate::draw::HEAP_TEXTURE_BEFORE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
@@ -10171,6 +10237,12 @@ impl Meter {
                 );
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                {
+                    let [made, again] = crate::descriptor::host::LIST_VIEWS_MADE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "views the list threads made per frame: {made:.0}, {again:.0} of them made by the same thread earlier in the frame (a frame-long cache would keep those)"
+                    );
+                }
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -11009,6 +11081,14 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_waited(size, true)
+    }
+
+    /// [`Self::uav_buffer`]; `wait` false: made resident by the system, not
+    /// waited for (`VICTORY_HASH_NO_WAIT=1`, for a buffer that only lists
+    /// recorded and sent after it name by address: those get the runtime's
+    /// paging-fence wait; no descriptor heap read earlier names it).
+    pub(crate) fn uav_buffer_waited(&self, size: u64, wait: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11034,7 +11114,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                if wait { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -11045,7 +11125,11 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if wait {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device))
+        } else {
+            made
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {
