@@ -1,12 +1,12 @@
-//! Discord Rich Presence (`VICTORY_DISCORD_APP=<application id>`, off without
-//! it): the game's name and icon in the user's Discord profile, with what the
-//! layer knows below it (menu or world, console profile, upscaler, frame
+//! Discord Rich Presence (on by default with this tree's Discord application,
+//! [`APP`]; `VICTORY_DISCORD_APP=<application id>` for another, `=0` off):
+//! the game's name and icon in the user's Discord profile, with what the
+//! layer knows below it (menu or world, upscaler, frame generation, frame
 //! rate) and the time played.
 //!
-//! The name is the one of the Discord application the user made in the
-//! Discord Developer Portal; the icon is an art asset uploaded there
-//! (`VICTORY_DISCORD_ICON=<asset key>`, default `icon`). Nothing of the title
-//! is sent or kept here.
+//! The name is the one of the Discord application in the Discord Developer
+//! Portal; the icon is an art asset uploaded there (`VICTORY_DISCORD_ICON=<asset
+//! key>`, default `icon`). Nothing of the title is sent or kept here.
 //!
 //! Discord's local IPC: a named pipe `\\.\pipe\discord-ipc-N` (N 0 to 9), each
 //! message an opcode (u32 LE), a length (u32 LE) and JSON. Opcode 0 is the
@@ -21,6 +21,11 @@ use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// This tree's Discord application (its name and its `icon` asset are what
+/// Discord shows); `VICTORY_DISCORD_APP` names another, `0` turns the
+/// presence off. An application id is not a secret.
+const APP: &str = "1576319461319774308";
 
 /// What the frame-rate line last said: frames a second, and whether the
 /// frames are the world's (many draws) rather than a menu's or a loading
@@ -38,10 +43,11 @@ pub(crate) fn frame(fps: f64, draws: f64) {
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let Some(app) = std::env::var("VICTORY_DISCORD_APP").ok().filter(|v| !v.trim().is_empty()) else {
-        return;
+    let app = match std::env::var("VICTORY_DISCORD_APP") {
+        Err(_) => APP.to_owned(),
+        Ok(v) if v.trim().is_empty() || v.trim() == "0" => return,
+        Ok(v) => v.trim().to_owned(),
     };
-    let app = app.trim().to_owned();
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if std::thread::Builder::new().name("victory-presence".into()).spawn(move || run(&app, started)).is_err() {
         tracing::warn!("Discord Rich Presence: no thread for it");
@@ -53,11 +59,6 @@ fn lines(fps: f64, world: bool) -> (String, String) {
     let details = if world { "In der Spielwelt" } else { "Im Menü oder Ladebildschirm" }.to_owned();
     let env = |name: &str| std::env::var(name).unwrap_or_default();
     let mut parts = Vec::new();
-    match env("VICTORY_MENU_CONSOLE").as_str() {
-        "series-s" => parts.push("Series S".to_owned()),
-        "series-x" => parts.push("Series X".to_owned()),
-        _ => {}
-    }
     if env("VICTORY_DLSS") == "1" {
         let mode = env("VICTORY_DLSS_MODE");
         let mut chars = mode.chars();
@@ -185,9 +186,9 @@ mod tests {
 
     #[test]
     fn the_activity_is_one_json_object() {
-        let json = activity_json("In der Spielwelt", "Series S · 30 fps", 1_700_000_000, "icon", 42, 7);
+        let json = activity_json("In der Spielwelt", "DLSS Quality · 30 fps", 1_700_000_000, "icon", 42, 7);
         assert!(json.starts_with("{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":42,\"activity\":{\"details\":\"In der Spielwelt\""));
-        assert!(json.contains("\"state\":\"Series S · 30 fps\""));
+        assert!(json.contains("\"state\":\"DLSS Quality · 30 fps\""));
         assert!(json.contains("\"timestamps\":{\"start\":1700000000}"));
         assert!(json.ends_with(",\"nonce\":\"7\"}"));
         assert_eq!(json.matches('{').count(), json.matches('}').count());
@@ -195,15 +196,15 @@ mod tests {
         assert!(!activity_json("Im Menü", "", 0, "icon", 1, 1).contains("\"state\""));
     }
 
-    /// Against the Discord running on this PC: `VICTORY_DISCORD_APP=<id> cargo test -p victory-gpu
-    /// presence_live -- --ignored --nocapture` shows a presence for 30 seconds.
+    /// Against the Discord running on this PC: `cargo test -p victory-gpu presence_live --
+    /// --ignored --nocapture` shows a presence for 30 seconds.
     #[test]
-    #[ignore = "needs Discord running and VICTORY_DISCORD_APP"]
+    #[ignore = "needs Discord running"]
     fn presence_live() {
-        let app = std::env::var("VICTORY_DISCORD_APP").expect("VICTORY_DISCORD_APP");
+        let app = std::env::var("VICTORY_DISCORD_APP").unwrap_or_else(|_| APP.to_owned());
         let mut pipe = connect(&app).expect("no Discord pipe took the handshake");
         let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let json = activity_json("In der Spielwelt", "Series S · DLSS Quality · 24 fps", started, "icon", std::process::id(), 1);
+        let json = activity_json("In der Spielwelt", "DLSS Quality · 24 fps", started, "icon", std::process::id(), 1);
         exchange(&mut pipe, 1, &json).expect("SET_ACTIVITY");
         std::thread::sleep(Duration::from_secs(30));
     }
