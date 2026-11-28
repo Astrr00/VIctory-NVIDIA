@@ -363,35 +363,83 @@ pub(crate) fn title_thread() {
     }
 }
 
-/// Looks every quarter of a millisecond where the title's submitting threads
-/// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
-fn sample() {
+/// A title thread being looked at: its number, its handle, its processor
+/// cycles and the processor's clock at the last look.
+type Looked = (u32, *mut std::ffi::c_void, u64, u64);
+
+/// The title's threads in a snapshot: those that started in one of the
+/// title's images, and its main thread (one of ours, "title-main"): number,
+/// start address, processor cycles; and the processor's clock then.
+/// ponytail: taken once per recording (a new snapshot costs tens of ms in the
+/// game); a thread made during the recording (under a second) is not looked at.
+fn title_threads(now: &super::report::Threads) -> (Vec<(u32, usize, u64)>, u64) {
+    let list = now
+        .all
+        .iter()
+        .filter(|(_, (_, name, start))| name == "title-main" || super::report::Names::module(*start).0.starts_with("victory-image-"))
+        .map(|(&id, &(cycles, _, start))| (id, start, cycles))
+        .collect();
+    (list, now.cycles)
+}
+
+/// Opens the threads of [`title_threads`], each kept only if its start
+/// address read through the handle is the one of the snapshot (a number used
+/// again since is not taken for the old thread).
+fn open_titles((list, clock): (Vec<(u32, usize, u64)>, u64)) -> Vec<Looked> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+    /// `ThreadQuerySetWin32StartAddress`.
+    const START: i32 = 9;
+    let mut out = Vec::new();
+    for (id, start, cycles) in list {
+        // SAFETY: a thread of our own process; the handle is closed by `sample` or here.
+        unsafe {
+            let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id);
+            if thread.is_null() {
+                continue;
+            }
+            let mut again = 0usize;
+            super::report::NtQueryInformationThread(thread, START, (&raw mut again).cast(), 8, std::ptr::null_mut());
+            if again != start {
+                CloseHandle(thread);
+                continue;
+            }
+            out.push((id, thread, cycles, clock));
+        }
+    }
+    out
+}
+
+/// Looks every millisecond where the title's threads are, while the
+/// recording goes on: what they do outside our calls (a loop on a value in
+/// memory has no event of its own). A thread that did not run since the last
+/// look is not stopped ("did not run"); the others carry the share of the
+/// last look's time they ran, in thousandths. A look's event spans from
+/// before the thread is stopped to after it runs on.
+fn sample(titles: (Vec<(u32, usize, u64)>, u64)) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        GetCurrentThread, ResumeThread, SetThreadPriority, SuspendThread, THREAD_PRIORITY_HIGHEST,
     };
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
-    let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let mut open = open_titles(titles);
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
-            if id == 0 {
-                continue;
-            }
-            let thread = match open.iter().find(|o| o.0 == id) {
-                Some(o) => o.1,
-                None => {
-                    // SAFETY: a thread of our own process.
-                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
-                    open.push((id, handle));
-                    handle
-                }
-            };
-            if thread.is_null() {
+        for (id, thread, cycles, tsc) in &mut open {
+            let (mut now, clock) = (0u64, unsafe { std::arch::x86_64::_rdtsc() });
+            // SAFETY: an open handle with query rights.
+            unsafe { super::report::QueryThreadCycleTime(*thread, &mut now) };
+            let ran = (now.saturating_sub(*cycles) * 1000 / clock.saturating_sub(*tsc).max(1)).min(1000);
+            (*cycles, *tsc) = (now, clock);
+            if ran == 0 {
+                let t = ticks();
+                put_of(*id, Kind::Sample, "did not run", (t, t), 0, 0, 0);
                 continue;
             }
             let mut words = [0usize; 64];
@@ -399,13 +447,14 @@ fn sample() {
             // this process and runs on before anything here allocates or
             // locks; its stack is read from its pointer to the end of that
             // page alone.
-            let at = unsafe {
+            let t0 = ticks();
+            let (at, t1) = unsafe {
                 let mut context = Aligned(std::mem::zeroed());
                 context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-                if SuspendThread(thread) == u32::MAX {
+                if SuspendThread(*thread) == u32::MAX {
                     continue;
                 }
-                let known = GetThreadContext(thread, &mut context.0) != 0;
+                let known = GetThreadContext(*thread, &mut context.0) != 0;
                 if known {
                     let sp = context.0.Rsp as usize & !7;
                     let n = ((sp | 0xfff) + 1 - sp) / 8;
@@ -413,10 +462,12 @@ fn sample() {
                         *word = (sp as *const usize).add(i).read_volatile();
                     }
                 }
-                ResumeThread(thread);
-                if known { context.0.Rip as usize } else { 0 }
+                ResumeThread(*thread);
+                (if known { context.0.Rip as usize } else { 0 }, ticks())
             };
-            let t = ticks();
+            if at == 0 {
+                continue;
+            }
             // What lies near the instruction may be a return address; where
             // the instruction is the system's, all of it may tell something.
             let mut frames = [0usize; DEPTH];
@@ -424,15 +475,12 @@ fn sample() {
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }
-            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            put_of(*id, Kind::Sample, "a sample", (t0, t1), at as u64, ran, keep(frames));
         }
-        let until = ticks() + frequency() / 4000;
-        while ticks() < until {
-            std::hint::spin_loop();
-        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    for (_, handle) in open {
-        // SAFETY: opened above.
+    for (_, handle, ..) in open {
+        // SAFETY: opened by `title_threads`.
         unsafe { CloseHandle(handle) };
     }
 }
@@ -543,10 +591,12 @@ pub(crate) fn presented() {
     }
     if !stage.began {
         stage.began = true;
-        stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        let before = super::report::Threads::now();
+        let titles = title_threads(&before);
+        stage.before = Some(before);
+        tracing::info!(file = %asked.file.display(), frames = asked.frames, titles = titles.0.len(), "the timeline begins (VICTORY_TIMELINE)");
         begin();
-        if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+        if std::thread::Builder::new().name("victory-sample".into()).spawn(move || sample(titles)).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
         frame();

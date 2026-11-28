@@ -10,20 +10,20 @@ use super::record::{COMPUTE, COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 #[derive(Default)]
 pub(super) struct Threads {
     /// By number: its processor cycles so far, its name, where it started.
-    all: HashMap<u32, (u64, String, usize)>,
+    pub(super) all: HashMap<u32, (u64, String, usize)>,
     /// The processor's clock and the performance counter then.
-    cycles: u64,
+    pub(super) cycles: u64,
     ticks: u64,
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    pub(super) fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
 }
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtQueryInformationThread(
+    pub(super) fn NtQueryInformationThread(
         thread: *mut std::ffi::c_void,
         class: i32,
         out: *mut std::ffi::c_void,
@@ -159,7 +159,7 @@ impl Names {
     }
 
     /// The module `address` lies in, and where in it; whether it is ours.
-    fn module(address: usize) -> (String, usize, bool) {
+    pub(super) fn module(address: usize) -> (String, usize, bool) {
         use windows_sys::Win32::System::LibraryLoader::{
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
             GetModuleHandleExW, GetModuleHandleW,
@@ -724,11 +724,14 @@ pub(super) fn chrome(
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
+                // `a` 0: the thread did not run since the last look (nothing was stopped).
+                let name = if e.a == 0 { e.name.to_string() } else { names.of(e.a as usize) };
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
-                    escaped(&names.of(e.a as usize)),
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"ran\":{},\"look_us\":{dur:.1},\"stack\":\"{}\"}}}}",
+                    escaped(&name),
                     e.a,
+                    e.b,
                     stack.join(" ")
                 )?;
             }
