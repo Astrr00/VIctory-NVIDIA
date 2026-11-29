@@ -93,6 +93,7 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+mod smooth;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(all(test, windows))]

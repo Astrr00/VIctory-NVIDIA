@@ -25,6 +25,8 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod lod_scale;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

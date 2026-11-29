@@ -119,6 +119,20 @@ const SETTINGS: &[(&str, &str)] = &[
     // around a held package; gone with it off, and the player saw no other difference. The fix
     // belongs in victory-shader (its wave64 lowering), to be done together with other shader work.
     ("VICTORY_WATER_LIGHT", "0"),
+    // The title's motion blur is left out (its downsample pass): it blurs by one frame's movement,
+    // so at this frame rate its smears are about twice as long as on the console and break into
+    // blocks on camera turns. ProjectLeonida/mandy leaves it out by default for the same reason.
+    ("VICTORY_MOTION_BLUR", "0"),
+    // The title's own 30-a-second limit raised to 60 (its limiter, frame time and shortest
+    // timer step; our clock unchanged): its limiter otherwise holds quiet scenes to 30.
+    // ProjectLeonida/mandy raises the limiter to 60 by default. Not used with
+    // VICTORY_FRAME_INTERVAL_MS, which gives the title the matching rate itself.
+    ("VICTORY_TITLE_RATE", "60"),
+    // The title's LOD distances at half (its one read of the multiplier, patched by the loader).
+    // In a still-camera A/B run (2026-11-29 stillab, 30-s phases, ~3,400 draws) 0.4 took 16 % of
+    // the draws and 1.6 ms a frame (6 of 6 pairs), with no difference the player could see
+    // standing still. 0.5 is a step back from that for pop-in while moving.
+    ("VICTORY_LOD_SCALE", "0.5"),
     // Landed lists are reset and given back by the late helper, not by the submitting thread. In one
     // A/B run (2026-11-29 lockab, 30-s phases, heavy city, 3000 MT/s): 'after the sending' 1.8 -> 0.2
     // ms, the submitting thread worked 55.9 -> 52.3 ms, frame time -2.0 +- 0.7 ms at equal draws,

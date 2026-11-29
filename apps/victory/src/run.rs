@@ -353,6 +353,39 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // Without VICTORY_FRAME_INTERVAL_MS: `VICTORY_TITLE_RATE=<rate>` gives the
+    // title that rate at all three reads of its setting (its limiter, its
+    // frame time and its timers' shortest step), our clock unchanged. Its own
+    // limiter otherwise holds every frame to 1/30 s, so quiet scenes stop at
+    // 30. The step is patched too: with only the limiter at 60, frames shorter
+    // than 1/30 s would still advance 1/30 s of game time (run fps-1: twice
+    // the speed). ProjectLeonida/mandy (leonida-loader vipatch.rs, GPL-3.0)
+    // raises the limiter to 60 by default.
+    #[cfg(windows)]
+    if execute
+        && victory_loader::frame_rate::asked_interval_ms().is_none()
+        && let Some(rate) = std::env::var("VICTORY_TITLE_RATE")
+            .ok()
+            .and_then(|r| r.trim().parse::<u32>().ok())
+            .filter(|r| (1..=1000).contains(r))
+    {
+        use victory_loader::frame_rate::{Patched, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { apply(image.base(), size, rate, &SITES) };
+        let patched = done.iter().filter(|d| **d == Patched::Done).count();
+        println!("frame rate: the title's rate {rate} ({patched} of {} reads of its setting patched; our clock as set)", SITES.len());
+    }
+    // VICTORY_LOD_SCALE / VICTORY_FAR_SCALE: the title's LOD distances and far
+    // plane scaled at their one read each (victory-loader lod_scale).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::lod_scale::apply_asked(image.base(), size) };
+        #[cfg(feature = "diagnostics")]
+        victory_hle::hook_ab();
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

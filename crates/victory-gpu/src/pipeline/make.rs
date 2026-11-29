@@ -88,6 +88,20 @@ fn leave_out() -> &'static [String] {
 /// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
+/// The first pass of the title's motion blur, the downsample (`CS_MotionBlurDownSample`, four
+/// variants): left out, the later passes find no movement and blur nothing. The blur is by one
+/// frame's movement, so below 30 frames a second its smears are longer than on the console and
+/// break into blocks of an older picture on camera turns; leaving out a later pass instead pastes
+/// stale tiles. Hashes and finding from ProjectLeonida/mandy (play-nvidia.ps1, GPL-3.0), after
+/// voidopcode/vilocity a0aa988 (GPL-3.0). Left out with `VICTORY_MOTION_BLUR=0`.
+const MOTION_BLUR: [&str; 4] = ["51e19585b4753814", "aaabcd7a8ec90db8", "9f3ecb8d133084bf", "2a00e6082220d9a5"];
+
+fn motion_blur_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_MOTION_BLUR").is_some_and(|v| v == "0"))
+        && shaders.iter().any(|s| MOTION_BLUR.contains(&s.hash.as_str()))
+}
+
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
@@ -101,6 +115,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
+    }
+    if motion_blur_left_out(shaders) {
+        return Some("the title's motion blur downsample, left out (VICTORY_MOTION_BLUR=0)");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {

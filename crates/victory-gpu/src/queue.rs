@@ -1091,6 +1091,11 @@ extern "system" fn present(
     S_OK
 }
 
+/// Told of each `VICTORY_AB` switch that changes, with what it becomes: for
+/// switches another crate keeps (the loader's LOD and far-plane factors).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub static AB_HOOK: std::sync::OnceLock<fn(&str, bool)> = std::sync::OnceLock::new();
+
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
@@ -1099,6 +1104,18 @@ fn frame_ends() {
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        }
+        // On: the system's priority boosts kept for the process, which the
+        // title turns off at its start (victory-hle SetProcessPriorityBoost).
+        if was != will
+            && let Some(hook) = AB_HOOK.get()
+        {
+            hook(switch, will);
+        }
+        if switch == "VICTORY_TITLE_BOOST" && was != will {
+            use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessPriorityBoost};
+            // SAFETY: our own process; the call only sets a flag.
+            let _ = unsafe { SetProcessPriorityBoost(GetCurrentProcess(), !will) };
         }
     });
 }

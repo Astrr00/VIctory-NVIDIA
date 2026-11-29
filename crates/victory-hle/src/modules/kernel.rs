@@ -429,6 +429,22 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// The title calls `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` once
+/// at its start, which turns off the system's wake boosts for every thread
+/// of the process, ours too: in heavy frames' timelines threads stood 12-15
+/// ms a frame woken but not running. `VICTORY_TITLE_BOOST=1`: the boosts are
+/// kept (the call does nothing; in diagnostics builds a `VICTORY_AB` phase
+/// sets them as well).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    // (Named in VICTORY_AB, the switch follows the phases, the first of which has it off.)
+    let in_ab = std::env::var("VICTORY_AB").is_ok_and(|ab| ab.split(',').any(|s| s.trim() == "VICTORY_TITLE_BOOST"));
+    if !in_ab && std::env::var_os("VICTORY_TITLE_BOOST").is_some_and(|v| v == "1") {
+        return 1;
+    }
+    // SAFETY: the title passes a process handle.
+    unsafe { windows_sys::Win32::System::Threading::SetProcessPriorityBoost(process, disable) }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -473,6 +489,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
         ],
     }
 }

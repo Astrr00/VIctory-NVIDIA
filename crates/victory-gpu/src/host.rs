@@ -10687,6 +10687,12 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // `VICTORY_PRESENT_SMOOTH`: a quick frame after a slow one waits a little
+            // (before the frame generation markers, so they do not count the wait).
+            {
+                let _held = crate::timeline::span("presents held even (VICTORY_PRESENT_SMOOTH)");
+                crate::smooth::hold();
+            }
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
@@ -10709,6 +10715,7 @@ impl Host {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
             }
+            crate::smooth::presented();
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");

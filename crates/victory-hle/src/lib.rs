@@ -163,3 +163,10 @@ mod tests {
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
+
+/// Lets `VICTORY_AB` phases set the loader's LOD and far-plane factors
+/// (`victory_loader::lod_scale`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn hook_ab() {
+    let _ = victory_gpu::queue::AB_HOOK.set(victory_loader::lod_scale::ab_changed);
+}
