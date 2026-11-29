@@ -855,6 +855,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
+        let (copy, first) = (copy.clone(), staging.first);
+        list.defer_host(move || copy.filled_from(first, crate::host::submissions().0));
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -899,9 +901,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        let copy = copy.clone();
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            // (Its slots wait for this submission: `resource::unfilled`.)
+            copy.filled_from(staging.first, crate::host::submissions().0);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1004,6 +1009,8 @@ impl PreludeUpload {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        // (Its slots wait for this submission: `resource::unfilled`.)
+        self.copy.filled_from(self.staging.first, crate::host::submissions().0);
         // A host copy that took the place of one with fewer levels: the slots
         // that show that one are made again once this upload has run.
         if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {

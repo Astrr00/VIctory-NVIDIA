@@ -2,9 +2,10 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id and its efficiency
-/// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster), its core (the same for a core's logical
+/// processors) and its logical processor.
+fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +25,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
         }
         at += info.Size as usize;
     }
@@ -32,7 +33,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
 }
 
 /// The sets of the fastest class, if there are slower ones too.
-fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
+fn fast_of(sets: &[(u32, u8, u8, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
@@ -159,16 +160,183 @@ impl Priority {
     }
 }
 
+/// The sets of a core the title's threads stay off, and those of the rest:
+/// the last core of the fastest class, if it is a whole core of two
+/// logical processors or more and all of it lies above logical processor
+/// 12. The title keeps its threads to 0-12 (of 49,526 events on its
+/// threads 8 ran on 14-15, notes 2026-11-28-cpu); on a Ryzen 7 5800X that
+/// leaves logical processors 14-15. With other than 16 logical processors
+/// (the title was only seen on 16; on 24 or 32 the last core is on another
+/// L3 than the title's), or one to a core, there is no such core: both
+/// empty.
+fn submit_core_of(sets: &[(u32, u8, u8, u8)]) -> (Vec<u32>, Vec<u32>) {
+    if sets.len() != 16 {
+        return (Vec::new(), Vec::new());
+    }
+    let best = sets.iter().map(|s| s.1).max().unwrap_or(0);
+    let Some(last) = sets.iter().filter(|s| s.1 == best).map(|s| s.2).max() else {
+        return (Vec::new(), Vec::new());
+    };
+    let (core, rest): (Vec<&(u32, u8, u8, u8)>, Vec<_>) = sets.iter().partition(|s| s.2 == last);
+    if core.len() < 2 || core.iter().any(|s| s.3 <= 12) {
+        return (Vec::new(), Vec::new());
+    }
+    (core.iter().map(|s| s.0).collect(), rest.iter().map(|s| s.0).collect())
+}
+
+/// Where the submitting thread and the process's other threads run
+/// ([`submit_core_of`]; both change while the title runs with `VICTORY_AB`,
+/// and switched off, each goes back to no selection):
+/// - `VICTORY_SUBMIT_CORE=1`: the submitting thread selects only that
+///   core's sets, a hard lock (CPU sets are hard on this Windows build,
+///   tested 2026-11-29). The control arm.
+/// - `VICTORY_SUBMIT_CORE_ALONE=1`: the process's default sets are the
+///   rest, so every other thread of ours (and the driver's and
+///   dstorage's) keeps off that core, and the submitting thread selects
+///   every set: it can use the emptied core without being held there.
+///   (With both, the first decides the submitting thread.)
+///
+/// [`Self::keep`] is called before each look at the line; it asks the
+/// system only when a switch has changed. So both need the submitting
+/// thread of ours (`VICTORY_ASYNC_SUBMIT=1`, or thin lists): without it
+/// nothing changes, and with that switch flipped off by `VICTORY_AB`, a
+/// flip of these waits until the line has work again.
+///
+/// Timeline2 (2026-11-28, 7 captures): victory-submit ran 63-99 % of its time
+/// on logical processors 4-7, beside the title's thread 31708 (83 % there),
+/// victory-relay and victory-heap-sync; the other half of its core was busy
+/// with threads of ours at least 27 % of that time (the title's own code is
+/// not seen there).
+pub(crate) struct Placement {
+    /// (`VICTORY_SUBMIT_CORE`, `VICTORY_SUBMIT_CORE_ALONE`) as last applied.
+    applied: (bool, bool),
+}
+
+impl Placement {
+    pub(crate) fn new() -> Self {
+        Self { applied: (false, false) }
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
+        };
+        let want = (crate::asked_for!("VICTORY_SUBMIT_CORE"), crate::asked_for!("VICTORY_SUBMIT_CORE_ALONE"));
+        if self.applied == want {
+            return;
+        }
+        let was = std::mem::replace(&mut self.applied, want);
+        // (That core's sets, the rest, all of them.)
+        static SETS: std::sync::OnceLock<Option<[Vec<u32>; 3]>> = std::sync::OnceLock::new();
+        let Some([core, rest, all]) = SETS.get_or_init(|| {
+            let (core, rest) = submit_core_of(&cpu_sets());
+            if core.is_empty() {
+                tracing::warn!(
+                    "VICTORY_SUBMIT_CORE, VICTORY_SUBMIT_CORE_ALONE: no whole core above logical processor 12, which the \
+                     title's threads stay off (16 logical processors, two to a core, needed): nothing changed"
+                );
+                return None;
+            }
+            let all = core.iter().chain(&rest).copied().collect();
+            Some([core, rest, all])
+        }) else {
+            return;
+        };
+        let thread = |(own, alone): (bool, bool)| -> &[u32] {
+            if own {
+                core
+            } else if alone {
+                all
+            } else {
+                &[]
+            }
+        };
+        let process = |(_, alone): (bool, bool)| -> &[u32] { if alone { rest } else { &[] } };
+        // None: no selection.
+        let ids = |ids: &[u32]| (if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() }, ids.len() as u32);
+        // The system's error of a call that failed, taken at once (None: it
+        // worked, or was not needed).
+        let error = |ok: i32| (ok == 0).then(std::io::Error::last_os_error);
+        // The thread's own first: never held to the rest alone while it
+        // switches on.
+        let mut failed = (None, None);
+        if thread(was) != thread(want) {
+            let (at, n) = ids(thread(want));
+            // SAFETY: our own thread; a list of the system's own set ids, or none.
+            failed.0 = error(unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), at, n) });
+            if n == 0 {
+                // As at its start, where there are two kinds of cores.
+                keep_on_fast_cores("victory-submit");
+            }
+        }
+        if process(was) != process(want) {
+            let (at, n) = ids(process(want));
+            // SAFETY: our own process; a list of the system's own set ids, or none.
+            failed.1 = error(unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), at, n) });
+        }
+        tracing::info!(
+            own = want.0,
+            alone = want.1,
+            thread_failed = ?failed.0,
+            process_failed = ?failed.1,
+            sets = ?core,
+            "the submitting thread's core (VICTORY_SUBMIT_CORE, VICTORY_SUBMIT_CORE_ALONE)"
+        );
+    }
+}
+
+/// Whether the system's priority boosts are off for this process and for
+/// the calling thread: the title imports SetProcessPriorityBoost, which goes
+/// to Windows unseen (notes 2026-11-28-cpu, item 5). Logged once, by the
+/// submitting thread at its start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_boosts() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessPriorityBoost, GetThreadPriorityBoost,
+    };
+    let (mut process, mut thread) = (0, 0);
+    // SAFETY: plain queries of our own process and thread.
+    unsafe {
+        GetProcessPriorityBoost(GetCurrentProcess(), &mut process);
+        GetThreadPriorityBoost(GetCurrentThread(), &mut thread);
+    }
+    tracing::info!(process_off = process != 0, thread_off = thread != 0, "the system's priority boosts");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
-        assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
-        assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
+        assert_eq!(fast_of(&[(256, 1, 0, 0), (257, 1, 0, 1), (258, 0, 2, 2)]), [256, 257]);
+        assert!(fast_of(&[(256, 0, 0, 0), (257, 0, 0, 1)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn the_submitting_threads_core_is_the_last_one_if_the_title_stays_off_it() {
+        // A Ryzen 7 5800X as Windows numbers it: a core's index is its first logical processor's.
+        let sets: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|lp| (256 + u32::from(lp), 0, lp & !1, lp)).collect();
+        let (core, rest) = submit_core_of(&sets);
+        assert_eq!(core, [270, 271]);
+        assert_eq!(rest, (256..270).collect::<Vec<u32>>());
+        // Twelve or fourteen logical processors: the last core reaches 12 or below.
+        assert!(submit_core_of(&sets[..12]).0.is_empty());
+        assert!(submit_core_of(&sets[..14]).0.is_empty());
+        // Sixteen cores of one logical processor each: no whole core of two.
+        let single: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|lp| (256 + u32::from(lp), 0, lp, lp)).collect();
+        assert!(submit_core_of(&single).0.is_empty());
+        // Two kinds of cores (an i5-12600K: six fast ones of two, then four
+        // slow ones): the last fast core is 10-11.
+        let hybrid: Vec<(u32, u8, u8, u8)> =
+            (0..16u8).map(|lp| (256 + u32::from(lp), u8::from(lp < 12), if lp < 12 { lp & !1 } else { lp }, lp)).collect();
+        assert!(submit_core_of(&hybrid).0.is_empty());
+        // A Ryzen 9 5900X: 24 logical processors, the last core on the other L3.
+        let wide: Vec<(u32, u8, u8, u8)> = (0..24u8).map(|lp| (256 + u32::from(lp), 0, lp & !1, lp)).collect();
+        assert!(submit_core_of(&wide).0.is_empty());
+        assert!(submit_core_of(&[]).0.is_empty());
     }
 }

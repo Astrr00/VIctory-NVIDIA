@@ -95,6 +95,8 @@ pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+#[cfg(all(test, windows))]
+mod adjacency;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

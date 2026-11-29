@@ -265,7 +265,13 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        // Only victory-submit's (a test's lane leaves the process alone).
+        let mut placement = OURS.get().then(crate::cores::Placement::new);
         loop {
+            // Before the lane's lock: `VICTORY_SUBMIT_CORE(_ALONE)`, when they flip.
+            if let Some(placement) = &mut placement {
+                placement.keep();
+            }
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
@@ -783,6 +789,8 @@ fn started() -> bool {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
+            #[cfg(feature = "diagnostics")]
+            crate::cores::log_boosts();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {

@@ -105,7 +105,26 @@ const SETTINGS: &[(&str, &str)] = &[
     // each slot is now taken by one of them a frame. In one A/B run (2026-11-28, 30-s phases):
     // slots due 120-370 against 400-3,600 without, 0.3-1.7 frames late against 2-13, fps the same.
     ("VICTORY_PASS_CLAIM", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
+    // Prelude lists are reset where they are given back, not by the submitting thread when it takes
+    // them for the next recording. In one A/B run (2026-11-29, 20-s phases, 3000 MT/s): the
+    // submitting thread -1.4 ms a frame, frame time -0.5 to -0.9 ms, all preludes taken open.
+    ("VICTORY_PRELUDE_OPEN", "1"),
+    // Textures of 64 KiB and less at multiples of 4 KiB in their block, where the host allows it
+    // (the pool queries the exact desc it creates). First NVIDIA run (RTX 3070 Ti, 2026-11-29): 29,000
+    // small textures in 312 MB instead of ~1.3 GB, 33,000 textures held instead of ~22,000, 'held
+    // back for room' 13,000 instead of 322,000, the card under its budget, no device loss.
+    ("VICTORY_POOL_SMALL", "1"),
+    // The water's tiled light (water_shading CS_TransmissionVolumetrics_Tiled and _Tiled_LocalLights)
+    // left out: on an RTX 3070 Ti (2026-11-29) it drew squares at the waterline under boats and
+    // around a held package; gone with it off, and the player saw no other difference. The fix
+    // belongs in victory-shader (its wave64 lowering), to be done together with other shader work.
+    ("VICTORY_WATER_LIGHT", "0"),
+    // Landed lists are reset and given back by the late helper, not by the submitting thread. In one
+    // A/B run (2026-11-29 lockab, 30-s phases, heavy city, 3000 MT/s): 'after the sending' 1.8 -> 0.2
+    // ms, the submitting thread worked 55.9 -> 52.3 ms, frame time -2.0 +- 0.7 ms at equal draws,
+    // fewer frames over 100 ms. VICTORY_FAULT_UNLOCKED in the same run: guard waits of all threads
+    // 84 -> 25 ms a frame but no frame gain, and together with this one less than this one alone.
+    ("VICTORY_LAND_ASIDE", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records

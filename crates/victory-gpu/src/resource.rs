@@ -1260,6 +1260,11 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The lowest title level an upload into it was sent from, and the
+    /// submission that sent it (`level << 56 | submission`; `u64::MAX`: none
+    /// sent yet; 0: not cut from a block): what [`unfilled`] tells its slots
+    /// to wait for.
+    pub(crate) sent: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -2830,6 +2835,10 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        // (Made a moment ago in a block, if it was: `crate::pool::texture`;
+        // a target, depth or unordered texture at the address of one made
+        // and gone within that second is not.)
+        let sent = if flags & 0x7 == 0 && crate::pool::fresh(&texture) { u64::MAX } else { 0 };
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2841,8 +2850,18 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(sent),
             flags,
         }
+    }
+
+    /// An upload into it of the title's levels from `level` on goes with
+    /// submission `at` (0: it has run). Of two, the one from the lower level
+    /// counts (then the earlier one): a view of higher levels may wait for an
+    /// upload it did not need.
+    pub(crate) fn filled_from(&self, level: u32, at: u64) {
+        let sent = u64::from(level.min(255)) << 56 | at.min((1 << 56) - 1);
+        self.sent.fetch_min(sent, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A texture made without memory of its own (`crate::tiles`): counted
@@ -2866,6 +2885,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: Default::default(),
             flags,
         }
     }
@@ -2946,6 +2966,25 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// The submission after which the host copy of title texture `this` holds
+/// the title's levels from `first` on, if it may not hold them yet
+/// (`u64::MAX`: no upload of them was sent). Only of a copy cut from a block,
+/// whose piece holds what the texture there before left (the pool clears
+/// nothing), and not of one the host copies into ([`HostTexture::sent`]).
+#[cfg(windows)]
+pub(crate) fn unfilled(this: This, first: u32) -> Option<u64> {
+    let sent = made_copy(this)?.sent.load(std::sync::atomic::Ordering::Relaxed);
+    let (level, at) = ((sent >> 56) as u32, sent & ((1 << 56) - 1));
+    if sent == 0 || (level <= first && at <= crate::host::submissions().1) {
+        return None;
+    }
+    // (Asked only now: both take a lock that every thread wants.)
+    if crate::texture::host_wrote(this as usize) || is_aliased(this) {
+        return None;
+    }
+    Some(if level > first { u64::MAX } else { at })
 }
 
 /// A host texture like the title's: same description, in GPU memory,

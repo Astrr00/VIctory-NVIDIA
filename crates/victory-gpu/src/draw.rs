@@ -3823,7 +3823,9 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        // (Read once; `VICTORY_AB` can flip it within a run: squares on the water around a
+        // boat came back on 2026-11-28 and this is one of two suspects.)
+        let alpha_too = crate::toggled!("VICTORY_AMBIENT_SPECULAR_ALPHA");
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {

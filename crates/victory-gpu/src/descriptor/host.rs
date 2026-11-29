@@ -371,21 +371,110 @@ static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether a title slot of a texture cut from a block shows it only once
+/// the upload of the levels its view shows has run on the card
+/// (`VICTORY_SHOW_FILLED=1`; off: [`FILL`] counts what it would hold). The
+/// pool clears nothing: a piece holds what the texture there before left,
+/// and a slot made before the upload ran shows that, the likeliest cause of
+/// the coloured noise of run waterlight0 (2026-11-29, textures at 4 KiB
+/// multiples, the blocks full). Made at
+/// once, by a draw's table, by `super::make_waiting`, by the heap's records
+/// of texture objects or by the pass, a slot is read by index by lists sent
+/// before the one with the upload; [`show_new_later`] waits for those begun
+/// before the texture was made, not for its upload.
+pub(crate) fn show_filled() -> bool {
+    crate::asked_for!("VICTORY_SHOW_FILLED")
+}
+
+/// Frames a slot waits for its texture's upload ([`show_filled`]) at most,
+/// from when it was asked for: then it is made as before. (An upload no
+/// list sends is one a writer of ours does not note.)
+const FILL_FRAMES: u64 = 30;
+
+/// [`show_filled`] since the start: slots made at once whose texture's
+/// upload had not run (held with the switch), flips put back to wait for it,
+/// and slots made anyway after [`FILL_FRAMES`].
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn fill_count(which: usize) {
+    FILL[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The [`FILL`] line of the 5-second lines: what was counted since the last
+/// one, so the phases of an A/B run split, and since the start. Called from
+/// one thread.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOGGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let now = FILL.each_ref().map(|n| n.load(Relaxed));
+    let [held, again, late] = now;
+    let [d_held, d_again, d_late] = [0, 1, 2].map(|i| now[i] - LOGGED[i].swap(now[i], Relaxed));
+    if d_held + d_again + d_late > 0 {
+        tracing::info!(
+            "texture slots of textures cut from blocks that would show them before their upload had run (VICTORY_SHOW_FILLED={}), \
+             in the last 5 seconds: {d_held} asks to make one at once (a held slot is asked again by each draw), {d_again} \
+             flips put back to wait (each look again), {d_late} made after {FILL_FRAMES} frames anyway; since the start: \
+             {held}, {again}, {late}",
+            u8::from(show_filled())
+        );
+    }
+}
+
 /// The submissions begun when the host texture `view` shows was made, if
-/// one begun before that may still run (`crate::pool::begun_before`). The
-/// host texture is made here if it is not yet, as [`make`] would.
-fn begun_before(view: &View) -> Option<u64> {
+/// one begun before that may still run (`crate::pool::begun_before`); and the
+/// submission with the upload of what the view shows, if that may not have
+/// run (`crate::resource::unfilled`). The host texture is made here if it is
+/// not yet, as [`make`] would.
+fn begun_before(view: &View) -> (Option<u64>, Option<u64>) {
     // (Resolved first: the texture made here, a moment ago, is the case.)
     let shader = match view {
-        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
-        View::Shader(..) => view.clone(),
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view),
+        View::Shader(..) => Some(view.clone()),
+        _ => None,
+    };
+    let Some(View::Shader(resource, _)) = shader else {
+        return (None, None);
+    };
+    let this = resource as crate::object::This;
+    let Some(texture) = crate::resource::host_resource(this) else {
+        return (None, None);
+    };
+    // The levels the view shows, as the draws and the pass upload them.
+    let first = match view {
+        View::Placed(_, _, desc) => crate::resource::first_mip(desc),
+        _ => 0,
+    };
+    (crate::pool::begun_before(texture), crate::resource::unfilled(this, first))
+}
+
+/// [`begun_before`]'s second half for a flip looked at again while it waits
+/// ([`show_filled`]): of a texture with a host copy, without asking for it
+/// as a draw would (no level wanted, nothing made; `made_copy` still notes
+/// a use). Without one, as [`begun_before`].
+fn unfilled_again(view: &View) -> Option<u64> {
+    let (this, first) = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            (crate::resource::texture_at(address, resource)?, crate::resource::first_mip(desc))
+        }
+        View::Shader(resource, _) => (*resource as crate::object::This, 0),
         _ => return None,
     };
-    let View::Shader(resource, _) = shader else {
-        return None;
-    };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    match crate::resource::made_copy(this) {
+        Some(_) => crate::resource::unfilled(this, first),
+        None => begun_before(view).1,
+    }
+}
+
+/// The submission a slot made at once from `view` waits for: [`begun_before`]
+/// with [`show_new_later`], and with [`show_filled`] the upload of what the
+/// view shows (counted either way).
+fn held_until(view: &View) -> Option<u64> {
+    let (begun, unfilled) = begun_before(view);
+    if unfilled.is_some() {
+        fill_count(0);
+    }
+    begun.filter(|_| show_new_later()).max(unfilled.filter(|_| show_filled()))
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -2980,7 +3069,9 @@ impl HostHeap {
         }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.iter().any(|f| f.heap == own && f.after > finished) {
+            // (A flip held until its texture's upload is sent, `after == u64::MAX` under
+            // VICTORY_SHOW_FILLED, waits for no submission the card can finish.)
+            if flips.iter().any(|f| f.heap == own && f.after > finished && f.after != u64::MAX) {
                 return true;
             }
         }
@@ -3077,8 +3168,17 @@ impl HostHeap {
                 return 0;
             }
             let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
+            // (`u64::MAX`: an upload no list had sent yet ([`show_filled`]),
+            // asked again by the texture pass only, not after each batch of
+            // uploads ahead or bake: at most twice a frame. Elsewhere once it
+            // waited [`FILL_FRAMES`], for a heap the pass does not reach, or
+            // with `VICTORY_HEAP_TEXTURES=0`.)
+            let in_pass = crate::descriptor::IN_TEXTURE_PASS.get();
+            let frame = crate::frame::current();
+            let due = |f: &Flip| in_pass || f.late.is_some_and(|since| frame.saturating_sub(since) >= FILL_FRAMES);
+            let (ready, wait): (Vec<Flip>, Vec<Flip>) = flips
+                .drain(..)
+                .partition(|f| (f.after <= finished || (f.after == u64::MAX && due(f))) && f.heap == own);
             *flips = wait;
             ready
         };
@@ -3118,6 +3218,27 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    continue;
+                }
+            }
+            // Not before the upload of what the view shows has run
+            // ([`show_filled`]; counted either way): a flip of
+            // `show_new_later` waited only for the lists begun before the
+            // texture was made, one of a draw's list for that list, which
+            // may have sent no upload. (Looked at again with the switch on:
+            // [`unfilled_again`], which asks for nothing.)
+            let unfilled = || if show_filled() { unfilled_again(&view) } else { begun_before(&view).1 };
+            if let Some(since) = f.late
+                && let Some(after) = unfilled().filter(|&after| after > finished)
+            {
+                let waited = crate::frame::current().saturating_sub(since) >= FILL_FRAMES;
+                fill_count(if waited { 2 } else { 1 });
+                if show_filled() && !waited {
+                    // Put back once: a `mirror` since the pending entry was taken may have
+                    // queued its own flip for the slot already.
+                    if NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert((f.heap, f.index, f.key)) {
+                        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip { after, ..f });
+                    }
                     continue;
                 }
             }
@@ -4097,12 +4218,12 @@ impl HostHeap {
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it ([`show_new_later`]).
             // The slot shows what it showed (or the neutral texture), and the
-            // new view when they have all run.
+            // new view when they have all run. The same until the upload of
+            // what it shows has run ([`show_filled`]).
             if !later
                 && !self.sampler
-                && show_new_later()
                 && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
+                && let Some(after) = held_until(&view)
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.

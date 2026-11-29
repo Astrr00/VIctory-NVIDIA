@@ -253,8 +253,10 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match self.copy(&jobs, value) {
+                // (Their slots need wait for nothing more: `resource::unfilled`.)
+                Ok(()) => jobs.iter().for_each(|job| job.copy.filled_from(job.staging.first, 0)),
+                Err(e) => tracing::warn!(error = %e, "uploads ahead did not run"),
             }
             finish(jobs);
         }

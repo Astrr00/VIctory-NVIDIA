@@ -1435,8 +1435,9 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// prelude is used only while its list's submission runs, so a list takes
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
-/// (Each with when its allocator was made, for [`allocator_trim`].)
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+/// (Each with when its allocator was made, for [`allocator_trim`], and
+/// whether it is open, reset and empty: [`prelude_open`].)
+static PRELUDES: Mutex<Vec<(Prelude, u64, bool)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
@@ -1456,6 +1457,48 @@ fn prelude_pool() -> bool {
 
 /// Preludes alive (held by a list or kept), for the memory line.
 pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_PRELUDE_OPEN=1` (off; with `VICTORY_AB` on and off while the
+/// title runs): a prelude is reset where it is given back
+/// ([`HostList::give_prelude`], after its list's last submission ran),
+/// not where it is taken for its next recording. By default that is still
+/// the submitting thread, at its landing; off it only with
+/// `VICTORY_LAND_ASIDE=1`, where the late helper lands. The profile at
+/// 2133 MT/s (2026-11-28) had the prelude's list and allocator resets at
+/// about 3 % of the submitting thread, 2.0-2.2 ms a frame. Whether a
+/// pooled one is open is kept with it ([`PRELUDES`]), never read from the
+/// switch: a flip never resets an open list or records into a closed one.
+fn prelude_open() -> bool {
+    crate::asked_for!("VICTORY_PRELUDE_OPEN")
+}
+
+/// `prelude`, closed and its last run finished, reset and left open and
+/// empty for its next recording ([`prelude_open`]); `fresh`: its
+/// allocator is new and needs no reset. Whether it is: if not, it stays
+/// closed and its taker resets it.
+fn reset_open((allocator, list): &Prelude, fresh: bool) -> bool {
+    // SAFETY: the list is closed and its last run has finished; a fresh
+    // allocator is new and empty.
+    unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| list.Reset(allocator, None)) }.is_ok()
+}
+
+/// Since the last frame line: preludes recorded, and of them those taken
+/// from [`PRELUDES`] open ([`prelude_open`]).
+#[cfg(feature = "diagnostics")]
+static PRELUDES_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`PRELUDES_TAKEN`], for the frame-rate line, while the switch is on or
+/// open ones are still taken.
+#[cfg(feature = "diagnostics")]
+fn prelude_open_line(frames: f64) {
+    let [all, open] = [0, 1].map(|i| PRELUDES_TAKEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if open > 0.0 || prelude_open() {
+        tracing::info!(
+            "preludes taken open: {open:.1} of {all:.1} recorded per frame (VICTORY_PRELUDE_OPEN: reset where \
+             given back)"
+        );
+    }
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -6997,12 +7040,22 @@ impl HostList {
         if !prelude_pool() {
             return;
         }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some((mut prelude, mut made)) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
+        };
+        // `prelude_open`: reset here, where its last run has finished (an
+        // old allocator taken anew first), if the pool has room for it: one
+        // dropped below is not reset for nothing. Outside the pool's lock.
+        let open = prelude_open() && {
+            let room = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len() < PRELUDES_KEPT;
+            room && {
+                let fresh = allocator_refresh(&mut prelude.0, &mut made, &ALLOCATOR_TRIMS[1]);
+                reset_open(&prelude, fresh)
+            }
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
+            kept.push((prelude, made, open));
         } else {
             drop(kept);
             drop(prelude);
@@ -7498,23 +7551,42 @@ impl HostList {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        // Open and empty already ([`prelude_open`]): only one taken from the
+        // pool can be, whatever the switch says now. One this list held from
+        // an earlier submission has run since and is reset as before.
+        let mut open = false;
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            *held = match kept {
+                Some((prelude, made, was_open)) => {
+                    open = was_open;
+                    Some((prelude, made))
+                }
+                None => host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())),
+            };
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            PRELUDES_TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            PRELUDES_TAKEN[1].fetch_add(u64::from(open), Ordering::Relaxed);
+        }
         // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        // before the prelude records again; an open one had that at its
+        // give-back. Memory stack by skornuta, skornuta/victory-memory-stack
+        // 57fb136, GPL-3.0.)
+        let fresh = !open && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
+        // for); the textures are live. A fresh allocator is new and empty;
+        // an open prelude was reset at its give-back.
         let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+            (if fresh || open { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                if !open {
+                    list.Reset(allocator, None)?;
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -9876,6 +9948,8 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        #[cfg(feature = "diagnostics")]
+        prelude_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
@@ -10086,6 +10160,7 @@ impl Meter {
                         parts[7].saturating_sub(due_by_memory + remade + due_list),
                     );
                 }
+                crate::descriptor::host::fill_line();
                 if crate::descriptor::host::show_new_later() {
                     tracing::info!(
                         "slots of textures made while lists sent before them ran, shown once those had run \
