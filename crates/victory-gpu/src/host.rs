@@ -582,6 +582,28 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    // `VICTORY_BURY_ASIDE=1`: dropped by a thread of its own, not by the
+    // caller (the relay, at a landing, before it tells the waiters: drops of
+    // 20-45 ms were seen there in timelines of 2026-11-29). A full or gone
+    // channel drops here, as before.
+    if crate::asked_for!("VICTORY_BURY_ASIDE") {
+        static DROPPER: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>>> = OnceLock::new();
+        let dropper = DROPPER.get_or_init(|| {
+            let (send, take) = std::sync::mpsc::sync_channel::<Vec<(u64, Retired)>>(64);
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || take.into_iter().for_each(drop))
+                .ok()
+                .map(|_| send)
+        });
+        if let Some(dropper) = dropper
+            && let Err(std::sync::mpsc::TrySendError::Full(done) | std::sync::mpsc::TrySendError::Disconnected(done)) =
+                dropper.try_send(done)
+        {
+            drop(done);
+        }
+        return;
+    }
     drop(done);
 }
 
@@ -10161,6 +10183,7 @@ impl Meter {
                     );
                 }
                 crate::descriptor::host::fill_line();
+                crate::resource::slot_evict_line();
                 if crate::descriptor::host::show_new_later() {
                     tracing::info!(
                         "slots of textures made while lists sent before them ran, shown once those had run \

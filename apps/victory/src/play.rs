@@ -125,6 +125,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // fewer frames over 100 ms. VICTORY_FAULT_UNLOCKED in the same run: guard waits of all threads
     // 84 -> 25 ms a frame but no frame gain, and together with this one less than this one alone.
     ("VICTORY_LAND_ASIDE", "1"),
+    // Retired objects are dropped by a thread of their own, not by the relay at a landing before it
+    // tells the waiters. In one A/B run (2026-11-29 buryab, 30-s phases, heavy city): the relay's
+    // 'the rest' 6.7 -> 0.9 ms a frame, the submitting thread waiting for the card 1.6 -> 0.2 ms,
+    // fewer frames over 100 ms; frame time -0.9 +- 1.3 ms at equal draws.
+    ("VICTORY_BURY_ASIDE", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records

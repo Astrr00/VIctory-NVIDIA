@@ -2469,6 +2469,34 @@ pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::
 #[cfg(windows)]
 pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The 5-second line of [`SLOT_EVICT`] (what changed since the last one)
+/// and [`SLOT_STATE`]: whether textures that slots showed were let go when
+/// the player saw distant textures vanish. Called from one thread.
+#[cfg(windows)]
+pub(crate) fn slot_evict_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOGGED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+    let now = SLOT_EVICT.each_ref().map(|n| n.load(Relaxed));
+    let d: [u64; 8] = std::array::from_fn(|i| now[i].wrapping_sub(LOGGED[i].swap(now[i], Relaxed)));
+    if d[..7].iter().all(|&n| n == 0) {
+        return;
+    }
+    let [on, kept, blocked, idle] = SLOT_STATE.each_ref().map(|n| n.load(Relaxed));
+    tracing::info!(
+        "textures let go though slots showed them (VICTORY_SLOT_EVICT), in the last 5 seconds: {} let go ({} MB), {} slots \
+         put back to waiting, {} made again, {} of them within {FAST_BACK_MS} ms, {} attempts given up as a draw used the \
+         texture; since the start {} let go; evicting now {on}; the last pass that found idle-looking textures (may be \
+         older): {idle} of them, {kept} kept for a table's recent use, {blocked} shown by slots picked by index",
+        d[0],
+        d[1] >> 20,
+        d[2],
+        d[3],
+        d[4],
+        d[6],
+        now[0],
+    );
+}
+
 /// A texture back within this time was a bad victim; one that came back
 /// is not a victim again for [`PROTECT_MS`].
 #[cfg(windows)]
