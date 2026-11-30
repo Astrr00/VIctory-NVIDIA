@@ -317,7 +317,7 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 /// # Safety
 /// `context` is the state of a thread that faulted at a `clzero`; the
 /// lines its registers name are the title's to zero.
-unsafe fn clzero(context: &mut CONTEXT) -> bool {
+pub(crate) unsafe fn clzero(context: &mut CONTEXT) -> bool {
     // SAFETY: (every use) a line the title asked to zero.
     let zero = |rax: u64| unsafe { ((rax & !63) as *mut u8).write_bytes(0, 64) };
     let at = context.Rip as usize;
@@ -380,7 +380,7 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
 }
 
 /// `cmp rm, reg` between 64-bit registers (`REX.W 39 /r`): (`rm`, `reg`).
-fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
+pub(crate) fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
     let &[rex @ 0x48..=0x4f, 0x39, modrm] = code else {
         return None;
     };
@@ -388,7 +388,7 @@ fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+pub(crate) fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
         1 => &mut context.Rcx,
