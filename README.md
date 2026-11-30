@@ -147,8 +147,7 @@ we built, ran and measured many projects on the same NVIDIA PC: Leonida,
 [the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
 [Belobug's](https://github.com/Belobug/VIctory-Belobug-AMD),
 [DexNom's](https://github.com/DexNom/VIctory),
-[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
+[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune and then
 [foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
 stopped it on an RTX card, fixed or worked around it, measured the result, and
 carried what we learned to the next. Every pull request sent here was built
